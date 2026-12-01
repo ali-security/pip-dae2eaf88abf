@@ -120,3 +120,23 @@ def test_create_os_error_message(
     monkeypatch.setattr(install, "running_under_virtualenv", lambda: False)
     msg = create_os_error_message(error, show_traceback, using_user_site)
     assert msg == expected
+
+
+@pytest.mark.parametrize(
+    "arg, expected",
+    [
+        ("pip", True),
+        ("PIP", True),
+        ("pip==25.0", True),
+        ("pip>=23,<25", True),
+        ("pip[extra]", True),
+        ("pip @ https://example.com/pip-25.0-py3-none-any.whl", True),
+        ("pipx", False),
+        ("some-other-pkg", False),
+        ("./pip-25.0-py3-none-any.whl", False),
+        # The vendored packaging raises a plain ValueError for this one.
+        ("pip @ http://[::1", False),
+    ],
+)
+def test_arg_refers_to_pip(arg: str, expected: bool) -> None:
+    assert install._arg_refers_to_pip(arg) is expected

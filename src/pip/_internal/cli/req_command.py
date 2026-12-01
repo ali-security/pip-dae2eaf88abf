@@ -5,12 +5,13 @@ needing download / PackageFinder capability don't unnecessarily import the
 PackageFinder machinery and all its vendored dependencies, etc.
 """
 
+import contextlib
 import logging
 import os
 import sys
 from functools import partial
 from optparse import Values
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple
 
 from pip._internal.cache import WheelCache
 from pip._internal.cli import cmdoptions
@@ -33,7 +34,13 @@ from pip._internal.req.constructors import (
 from pip._internal.req.req_file import parse_requirements
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.resolution.base import BaseResolver
-from pip._internal.self_outdated_check import pip_self_version_check
+# Eagerly import self_outdated_check: the pip self version check must not
+# import (possibly replaced) pip code after the command body ran.
+from pip._internal.self_outdated_check import (
+    UpgradePrompt,
+    pip_self_version_check_emit,
+    pip_self_version_check_fetch,
+)
 from pip._internal.utils.temp_dir import (
     TempDirectory,
     TempDirectoryTypeRegistry,
@@ -153,6 +160,16 @@ class SessionCommandMixin(CommandContextMixIn):
         return session
 
 
+def _pip_self_version_check_fetch(
+    session: PipSession, options: Values
+) -> Optional[UpgradePrompt]:
+    return pip_self_version_check_fetch(session, options)
+
+
+def _pip_self_version_check_emit(upgrade_prompt: Optional[UpgradePrompt]) -> None:
+    pip_self_version_check_emit(upgrade_prompt)
+
+
 class IndexGroupCommand(Command, SessionCommandMixin):
 
     """
@@ -161,7 +178,8 @@ class IndexGroupCommand(Command, SessionCommandMixin):
     This also corresponds to the commands that permit the pip version check.
     """
 
-    def handle_pip_version_check(self, options: Values) -> None:
+    @contextlib.contextmanager
+    def pip_version_check(self, options: Values, args: List[str]) -> Iterator[None]:
         """
         Do the pip version check if not disabled.
 
@@ -171,21 +189,36 @@ class IndexGroupCommand(Command, SessionCommandMixin):
         assert hasattr(options, "no_index")
 
         if options.disable_pip_version_check or options.no_index:
+            yield
             return
 
-        # Otherwise, check if we're using the latest version of pip available.
-        session = self._build_session(
-            options,
-            retries=0,
-            timeout=min(5, options.timeout),
-            # This is set to ensure the function does not fail when truststore is
-            # specified in use-feature but cannot be loaded. This usually raises a
-            # CommandError and shows a nice user-facing error, but this function is not
-            # called in that try-except block.
-            fallback_to_certifi=True,
-        )
-        with session:
-            pip_self_version_check(session, options)
+        upgrade_prompt: Optional[UpgradePrompt] = None
+        try:
+            # Otherwise, check if we're using the latest version of pip available.
+            session = self._build_session(
+                options,
+                retries=0,
+                timeout=min(5, options.timeout),
+                # This is set to ensure the function does not fail when truststore
+                # is specified in use-feature but cannot be loaded. This usually
+                # raises a CommandError and shows a nice user-facing error, but
+                # this function is not called in that try-except block.
+                fallback_to_certifi=True,
+            )
+            with session:
+                upgrade_prompt = _pip_self_version_check_fetch(session, options)
+        except Exception:
+            logger.warning("There was an error checking the latest version of pip.")
+            logger.debug("See below for error", exc_info=True)
+
+        try:
+            yield
+        finally:
+            try:
+                _pip_self_version_check_emit(upgrade_prompt)
+            except Exception:
+                logger.warning("There was an error checking the latest version of pip.")
+                logger.debug("See below for error", exc_info=True)
 
 
 KEEPABLE_TEMPDIR_TYPES = [
