@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import stat
+import sys
 import tarfile
 import zipfile
 from typing import Iterable, List, Optional
@@ -74,12 +75,49 @@ def has_leading_dir(paths: Iterable[str]) -> bool:
     return True
 
 
-def is_within_directory(directory: str, target: str) -> bool:
+def _realpath(path: str) -> str:
+    """Return ``path`` with every symlink component resolved.
+
+    ``ntpath.realpath`` only resolves symlinks from Python 3.8 onward, so on
+    older Pythons on Windows resolve the components by hand.
+    """
+    if not (sys.platform == "win32" and sys.version_info < (3, 8)):
+        return os.path.realpath(path)
+    path = os.path.abspath(path)
+    for _ in range(64):
+        drive, rest = os.path.splitdrive(path)
+        parts = [part for part in rest.split(os.sep) if part]
+        current = drive + os.sep
+        for index, part in enumerate(parts):
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                link = os.readlink(current)
+                if link.startswith(("\\\\?\\", "\\??\\")):
+                    link = link[4:]
+                path = os.path.abspath(
+                    os.path.join(os.path.dirname(current), link, *parts[index + 1 :])
+                )
+                break
+        else:
+            return current
+    return path
+
+
+def is_within_directory(
+    directory: str, target: str, *, resolve_symlinks: bool = False
+) -> bool:
     """
     Return true if the absolute path of target is within the directory
+
+    When ``resolve_symlinks`` is true, resolve symlinks before comparing so
+    traversal through a symlink (e.g. "link/../file") is also caught.
     """
-    abs_directory = os.path.abspath(directory)
-    abs_target = os.path.abspath(target)
+    if resolve_symlinks:
+        abs_directory = _realpath(directory)
+        abs_target = _realpath(target)
+    else:
+        abs_directory = os.path.abspath(directory)
+        abs_target = os.path.abspath(target)
 
     prefix = os.path.commonprefix([abs_directory, abs_target])
     return prefix == abs_directory
@@ -146,6 +184,20 @@ def unzip_file(filename: str, location: str, flatten: bool = True) -> None:
         zipfp.close()
 
 
+def is_symlink_target_in_tar(tar: tarfile.TarFile, tarinfo: tarfile.TarInfo) -> bool:
+    """Check if the file pointed to by the symbolic link is in the tar archive"""
+    linkname = os.path.join(os.path.dirname(tarinfo.name), tarinfo.linkname)
+
+    linkname = os.path.normpath(linkname)
+    linkname = linkname.replace("\\", "/")
+
+    try:
+        tar.getmember(linkname)
+        return True
+    except KeyError:
+        return False
+
+
 def untar_file(filename: str, location: str) -> None:
     """
     Untar the file (with path `filename`) to the destination `location`.
@@ -178,7 +230,13 @@ def untar_file(filename: str, location: str) -> None:
             if leading:
                 fn = split_leading_dir(fn)[1]
             path = os.path.join(location, fn)
-            if not is_within_directory(location, path):
+
+            # The plain check rejects textual ".." escapes; resolving symlinks also
+            # catches a later member redirected outside by an earlier member's
+            # symlink (e.g. "link/../file").
+            if not is_within_directory(location, path) or not is_within_directory(
+                location, path, resolve_symlinks=True
+            ):
                 message = (
                     "The tar file ({}) has a file ({}) trying to install "
                     "outside target directory ({})"
@@ -187,6 +245,25 @@ def untar_file(filename: str, location: str) -> None:
             if member.isdir():
                 ensure_dir(path)
             elif member.issym():
+                # Reject symlinks resolving outside the destination, so a later
+                # member cannot be written through them.
+                target = os.path.join(os.path.dirname(path), member.linkname)
+                if not is_within_directory(location, target, resolve_symlinks=True):
+                    message = (
+                        "The tar file ({}) has a file ({}) trying to install "
+                        "outside target directory ({})"
+                    )
+                    raise InstallationError(
+                        message.format(filename, member.name, member.linkname)
+                    )
+                if not is_symlink_target_in_tar(tar, member):
+                    message = (
+                        "The tar file ({}) has a file ({}) trying to install "
+                        "outside target directory ({})"
+                    )
+                    raise InstallationError(
+                        message.format(filename, member.name, member.linkname)
+                    )
                 try:
                     tar._extract_member(member, path)
                 except Exception as exc:
